@@ -1,0 +1,67 @@
+graph TD
+    subgraph "Clients"
+        Creator[Creator App]
+        Viewer[Viewer App]
+    end
+    
+    subgraph "Edge / CDN"
+        LB[Load Balancer]
+        EdgeCache["CDN Edge - Tier 1"]
+        OriginCache["CDN Origin - Tier 2"]
+    end
+    
+    subgraph "Upload & Processing Plane"
+        UploadSvc[Upload Service]
+        Originals[("S3 - Originals")]
+        
+        subgraph "DAG Workflow"
+            Validator[Content ID / Validation]
+            Chunker[Chunker - GOP Split]
+            Q[Task Queue]
+            Worker_A[Worker - 1080p]
+            Worker_B[Worker - 360p]
+            Merger[Manifest Merger]
+        end
+        
+        Processed[("S3 - HLS / DASH")]
+    end
+    
+    subgraph "Metadata & Counting Plane"
+        API[API Server]
+        Cache[Redis - Metadata Cache]
+        MetaDB[("Metadata DB - Spanner")]
+        Kafka[["Kafka - View Events"]]
+        Flink[Flink - Batch Processor]
+    end
+
+    %% Upload Flow
+    Creator -->|"1. Upload Raw"| LB
+    LB --> UploadSvc
+    UploadSvc -->|"2. Save"| Originals
+    Originals -.->|"3. Trigger"| Validator
+    Validator -->|"Valid"| Chunker
+    Chunker -->|"4. Split"| Q
+    Q -->|"5a. Transcode"| Worker_A
+    Q -->|"5b. Transcode"| Worker_B
+    Worker_A -->|"6. Chunk Done"| Merger
+    Worker_B -->|"6. Chunk Done"| Merger
+    Merger -->|"7. Save Manifest"| Processed
+    
+    %% Streaming Flow
+    Viewer -.->|"10. Stream"| EdgeCache
+    EdgeCache -.->|"11. Miss"| OriginCache
+    OriginCache -.->|"12. Miss"| Processed
+    
+    %% Metadata Flow (Read)
+    Viewer -->|"8. Get Video Info"| LB
+    LB --> API
+    API -->|"9a. Check Cache"| Cache
+    Cache -.->|"Hit"| API
+    Cache -.->|"Miss"| API
+    API -->|"9b. DB Read"| MetaDB
+    
+    %% View Count Flow (Async Write)
+    Viewer -.->|"Pixel / Heartbeat"| UploadSvc
+    UploadSvc -->|"Event"| Kafka
+    Kafka -->|"Agg"| Flink
+    Flink -->|"Batch Update"| MetaDB
